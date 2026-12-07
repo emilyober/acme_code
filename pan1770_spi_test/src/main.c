@@ -1,3 +1,4 @@
+
 #include <zephyr/kernel.h>
 #include <zephyr/device.h>
 #include <zephyr/drivers/spi.h>
@@ -10,32 +11,49 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <stdint.h>
+#include <stdbool.h>
 
-/*settings*/
+/*
+ * ACME PAN1770 firmware
+ *
+ * Reads temperature over I2C, sends data over SPI,
+ * and sends temperature notifications over BLE.
+ *
+ * If the TMP117 is unavailable, the program uses
+ * a test temperature and the original SPI test pattern.
+ *
+ * SPI flash storage is not implemented yet.
+ */
+
+/* General settings */
 #define DEVICE_NAME "PAN1770_ACME"
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
 
-/*control sampling speed */
+/* Delay between samples, in milliseconds */
 #define SAMPLE_INTERVAL_MS 100
 
-/*SPI*/
+/* SPI and I2C controllers from the Zephyr devicetree */
 #define SPI_NODE DT_NODELABEL(spi3)
-
-/*I2C*/
 #define I2C_NODE DT_NODELABEL(i2c0)
 
-static const struct device *i2c_dev =DEVICE_DT_GET(I2C_NODE);
+static const struct device *spi_dev =
+    DEVICE_DT_GET(SPI_NODE);
 
+static const struct device *i2c_dev =
+    DEVICE_DT_GET(I2C_NODE);
+
+/* TMP117 I2C address and registers */
 #define TMP117_ADDR        0x48
-
 #define TMP117_TEMP_REG    0x00
 #define TMP117_CONFIG_REG  0x01
 #define TMP117_HIGH_REG    0x02
 #define TMP117_LOW_REG     0x03
 
-static const struct device *spi_dev =
-    DEVICE_DT_GET(SPI_NODE);
+/* Only the temperature register is used currently */
 
+
+/* SPI setup: 125 kHz, 8-bit transfers, MSB first */
 static const struct spi_config spi_cfg = {
     .frequency = 125000,
     .operation = SPI_WORD_SET(8) | SPI_TRANSFER_MSB,
@@ -43,7 +61,7 @@ static const struct spi_config spi_cfg = {
     .cs = NULL,
 };
 
-/*SPI test pattern */
+/* Original SPI test pattern for the oscilloscope */
 static uint8_t spi_data[] = {
     0xAA,
     0x55,
@@ -61,8 +79,12 @@ static struct spi_buf_set spi_tx = {
     .count = 1,
 };
 
-/*BLE UUIDs*/
 
+/* -------------------------------------------------
+ * BLE setup
+ * ------------------------------------------------- */
+
+/* Custom service and characteristic identifiers */
 #define BT_UUID_TEMP_SERVICE_VAL \
     BT_UUID_128_ENCODE(0x12345678, 0x1234, 0x5678, \
                        0x1234, 0x56789abcdef0)
@@ -77,10 +99,11 @@ static struct bt_uuid_128 temp_service_uuid =
 static struct bt_uuid_128 temp_char_uuid =
     BT_UUID_INIT_128(BT_UUID_TEMP_CHAR_VAL);
 
+/* Tracks whether the phone subscribed to notifications */
 static bool notifications_enabled = false;
 
-/*BLE notification subscription*/
 
+/* Called when the phone enables or disables notifications */
 static void temp_ccc_changed(
     const struct bt_gatt_attr *attr,
     uint16_t value)
@@ -95,8 +118,8 @@ static void temp_ccc_changed(
     }
 }
 
-/*BLE service*/
 
+/* BLE service containing the temperature characteristic */
 BT_GATT_SERVICE_DEFINE(
     temp_service,
 
@@ -106,11 +129,8 @@ BT_GATT_SERVICE_DEFINE(
 
     BT_GATT_CHARACTERISTIC(
         &temp_char_uuid.uuid,
-
         BT_GATT_CHRC_NOTIFY,
-
         BT_GATT_PERM_NONE,
-
         NULL,
         NULL,
         NULL
@@ -123,8 +143,8 @@ BT_GATT_SERVICE_DEFINE(
     )
 );
 
-/*advertising data*/
 
+/* Advertising information shown to nearby BLE devices */
 static const struct bt_data ad[] = {
 
     BT_DATA_BYTES(
@@ -140,39 +160,17 @@ static const struct bt_data ad[] = {
     ),
 };
 
-/*fake TMP117 function. later this will actually read I2C.*/
 
-static float read_temperature(void)
-{
-    static float fake_temp = 23.50f;
+/* -------------------------------------------------
+ * I2C: Read the TMP117 temperature register
+ * ------------------------------------------------- */
 
-    fake_temp += 0.10f;
-
-    if (fake_temp > 30.0f) {
-        fake_temp = 23.50f;
-    }
-
-    return fake_temp;
-}
-
-/*real TMP117 data to temp conversion*/
-static float tmp117_read_temperature(void)
-{
-    int16_t raw;
-
-    int err = tmp117_read_raw(&raw);
-
-    if (err) {
-        printk("TMP117 read failed: %d\n", err);
-
-        /*fake value while sensor is absent */
-        return 23.50f;
-    }
-
-    return raw * 0.0078125f;
-}
-
-/*real direct TMP117 read*/
+/*
+ * Reads two bytes from TMP117 register 0x00.
+ * Combines them into one signed 16-bit number.
+ *
+ * Returns 0 if successful or an error code if not.
+ */
 static int tmp117_read_raw(int16_t *raw)
 {
     uint8_t reg = TMP117_TEMP_REG;
@@ -191,6 +189,7 @@ static int tmp117_read_raw(int16_t *raw)
         return err;
     }
 
+    /* Combine high and low bytes */
     *raw = (int16_t)(
         ((uint16_t)data[0] << 8) |
         data[1]
@@ -199,36 +198,145 @@ static int tmp117_read_raw(int16_t *raw)
     return 0;
 }
 
-/*SPI "flash" test
- * Right now no flash chip exists, so SPI traffic is generated.*/
 
+/* -------------------------------------------------
+ * I2C: Convert TMP117 reading to Celsius
+ * ------------------------------------------------- */
+
+/*
+ * TMP117 resolution is 0.0078125 C per bit.
+ *
+ * NEW: sensor_ok reports whether the I2C read worked.
+ * This lets main() choose between real SPI temperature
+ * data and the original SPI test pattern.
+ */
+static float tmp117_read_temperature(bool *sensor_ok)
+{
+    int16_t raw;
+
+    int err = tmp117_read_raw(&raw);
+
+    if (err) {
+        printk("TMP117 read failed: %d\n", err);
+
+        *sensor_ok = false;
+
+        /* Original fallback while the sensor is absent */
+        return 23.50f;
+    }
+
+    *sensor_ok = true;
+
+    return raw * 0.0078125f;
+}
+
+
+/* -------------------------------------------------
+ * SPI: Original test pattern
+ * ------------------------------------------------- */
+
+/*
+ * Sends AA 55 AA 55 over SPI.
+ * Used when the TMP117 is not responding.
+ *
+ * This is the original oscilloscope test.
+ */
 static void fake_flash_store(void)
 {
-    int err;
-
-    err = spi_write(
+    int err = spi_write(
         spi_dev,
         &spi_cfg,
         &spi_tx
     );
 
     if (err) {
-        printk(
-            "SPI write failed: %d\n",
-            err
-        );
+        printk("SPI write failed: %d\n", err);
+    } else {
+        printk("SPI sent: AA 55 AA 55\n");
+    }
+}
+
+
+/* -------------------------------------------------
+ * SPI: Send actual temperature bytes
+ * ------------------------------------------------- */
+
+/*
+ * Converts Celsius into a signed integer representing
+ * hundredths of a degree, then sends it over SPI.
+ *
+ * Example:
+ * 25.00 C -> 2500 -> 0x09 0xC4
+ *
+ * This only transmits data. It does not store
+ * the temperature in flash memory yet.
+ */
+static void spi_send_temperature(float temperature)
+{
+    /* Convert Celsius to hundredths of a degree */
+    float scaled = temperature * 100.0f;
+
+    /* Round to the nearest hundredth */
+    if (scaled >= 0.0f) {
+        scaled += 0.5f;
+    } else {
+        scaled -= 0.5f;
+    }
+
+    int16_t temp_int = (int16_t)scaled;
+
+    /* Split the signed 16-bit value into two bytes */
+    uint8_t data[2] = {
+        (uint8_t)((uint16_t)temp_int >> 8),
+        (uint8_t)temp_int
+    };
+
+    /* Tell Zephyr which bytes to transmit */
+    struct spi_buf tx_buf = {
+        .buf = data,
+        .len = sizeof(data),
+    };
+
+    struct spi_buf_set tx = {
+        .buffers = &tx_buf,
+        .count = 1,
+    };
+
+    /* Send temperature bytes over SPI3 */
+    int err = spi_write(
+        spi_dev,
+        &spi_cfg,
+        &tx
+    );
+
+    if (err) {
+        printk("SPI temperature send failed: %d\n", err);
     } else {
         printk(
-            "SPI sent: AA 55 AA 55\n"
+            "SPI temperature bytes: %02X %02X\n",
+            (unsigned int)data[0],
+            (unsigned int)data[1]
         );
     }
 }
 
-/*BLE temperature transmission*/
 
+/* -------------------------------------------------
+ * BLE: Send temperature to the phone
+ * ------------------------------------------------- */
+
+/*
+ * Formats temperature as a text message.
+ * Example: TEMP=23.50
+ *
+ * Sends only when the phone has subscribed.
+ *
+ * Original BLE formatting is kept unchanged.
+ */
 static void ble_send_temperature(float temperature)
 {
     char message[32];
+
     int whole = (int)temperature;
 
     int fraction =
@@ -251,29 +359,23 @@ static void ble_send_temperature(float temperature)
 
         int err = bt_gatt_notify(
             NULL,
-
             &temp_service.attrs[2],
-
             message,
-
             strlen(message)
         );
 
         if (err) {
-            printk(
-                "BLE notify failed: %d\n",
-                err
-            );
+            printk("BLE notify failed: %d\n", err);
         } else {
-            printk(
-                "BLE sent: %s\n",
-                message
-            );
+            printk("BLE sent: %s\n", message);
         }
     }
 }
 
-/*main*/
+
+/* -------------------------------------------------
+ * Main program
+ * ------------------------------------------------- */
 
 int main(void)
 {
@@ -282,38 +384,34 @@ int main(void)
     printk("\n");
     printk("ACME PAN1770 demo starting\n");
 
-    /*check SPI*/
-
+    /* Check that the SPI controller is ready */
     if (!device_is_ready(spi_dev)) {
         printk("SPI3 not ready\n");
         return 0;
     }
+
+    /* Check that the I2C controller is ready */
     if (!device_is_ready(i2c_dev)) {
         printk("I2C0 not ready\n");
         return 0;
     }
 
     printk("I2C0 ready\n");
-
     printk("SPI3 ready\n");
 
-    /*start Bluetooth*/
 
+    /* Initialize Bluetooth */
     err = bt_enable(NULL);
 
     if (err) {
-        printk(
-            "Bluetooth init failed: %d\n",
-            err
-        );
-
+        printk("Bluetooth init failed: %d\n", err);
         return 0;
     }
 
     printk("Bluetooth ready\n");
 
-    /*start advertising*/
 
+    /* Start advertising as PAN1770_ACME */
     err = bt_le_adv_start(
         BT_LE_ADV_CONN_FAST_1,
         ad,
@@ -323,51 +421,46 @@ int main(void)
     );
 
     if (err) {
-        printk(
-            "Advertising failed: %d\n",
-            err
-        );
-
+        printk("Advertising failed: %d\n", err);
         return 0;
     }
 
-    printk(
-        "Advertising as %s\n",
-        DEVICE_NAME
-    );
+    printk("Advertising as %s\n", DEVICE_NAME);
 
-    /*main sampling loop*/
 
+    /* Main sampling loop */
     while (1) {
 
-        /*read temperature
-         * fake- later TMP117 I2C.
-         */
+        bool sensor_ok = false;
 
+        /*
+         * 1. Try reading the TMP117 over I2C.
+         *    sensor_ok tells us whether it responded.
+         */
         float temperature =
-            tmp117_read_temperature();
+            tmp117_read_temperature(&sensor_ok);
 
-        /*"store" using SPI
+        /*
+         * 2. Choose what to send over SPI.
          *
-         * currently AA 55 pattern- later actual flash memory.
+         *    Real sensor reading -> temperature bytes
+         *    Failed sensor read -> AA 55 AA 55 test pattern
          */
+        if (sensor_ok) {
+            spi_send_temperature(temperature);
+        } else {
+            fake_flash_store();
+        }
 
-        fake_flash_store();
-
-        /*send temperature over BLE.
+        /*
+         * 3. Send temperature over BLE.
+         *    Uses 23.50 C if the TMP117 read failed.
          */
+        ble_send_temperature(temperature);
 
-        ble_send_temperature(
-            temperature
-        );
-
-        /*wait before next sample.
-         */
-
+        /* 4. Wait before taking the next reading */
         k_sleep(
-            K_MSEC(
-                SAMPLE_INTERVAL_MS
-            )
+            K_MSEC(SAMPLE_INTERVAL_MS)
         );
     }
 
